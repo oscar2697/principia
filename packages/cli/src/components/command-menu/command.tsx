@@ -1,6 +1,8 @@
 import { SUPPORTED_CHAT_MODELS } from "@principia/shared"
 import { ThemeDialogContent, SesssionsDialogContent, AgentsDialogContent, ModelsDialogContent } from "../dialogs"
 import type { CommandType } from "./types"
+import { performLogin } from "../../lib/oauth"
+import { clearAuth } from "../../lib/auth"
 
 export const COMMANDS: CommandType[] = [
     {
@@ -65,8 +67,21 @@ export const COMMANDS: CommandType[] = [
         name: 'login',
         description: 'Login to your account',
         value: '/login',
-        action: (ctx) => {
+        action: async (ctx) => {
             ctx.toast.show({ message: 'Opening browser for login...' })
+
+            try {
+                await performLogin()
+
+                ctx.toast.show({
+                    variant: 'success',
+                    message: 'Signed in'
+                })
+            } catch (error) {
+                const message = error instanceof Error ? error.message : 'Signed In failed or timed out'
+
+                ctx.toast.show({ variant: 'error', message })
+            }
         }
     },
     {
@@ -74,7 +89,11 @@ export const COMMANDS: CommandType[] = [
         description: 'Logout from your account',
         value: '/logout',
         action: (ctx) => {
-            ctx.toast.show({ variant: 'success', message: 'Logged out successfully' })
+            clearAuth()
+            ctx.toast.show({ 
+                variant: 'success', 
+                message: 'Logged out successfully' 
+            })
         }
     },
     {
