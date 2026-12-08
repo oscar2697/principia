@@ -1,4 +1,3 @@
-import { findSupportedChatModel } from "@principia/shared"
 import z from "zod"
 import { zValidator } from "@hono/zod-validator"
 import { Hono } from "hono"
@@ -6,6 +5,8 @@ import { Hono } from "hono"
 import { MessageStatus, Mode, Role } from "@principia/database/enums"
 import { db } from '@principia/database/client'
 import type { AuthenticatedEnv } from "../middleware/require-auth"
+import { isSupportedChatModel } from "../lib/model"
+import { requireCreditsBalance } from "../middleware/require-credits-balance"
 
 const createSessionsSchema = z.object({
     title: z.string(),
@@ -14,7 +15,7 @@ const createSessionsSchema = z.object({
         role: z.enum(Role),
         content: z.string(),
         mode: z.enum(Mode),
-        model: z.string().refine((id) => !!findSupportedChatModel(id), 'Unsupported Model')
+        model: z.string().refine(isSupportedChatModel, 'Unsupported Model')
     })
         .optional()
 })
@@ -70,7 +71,7 @@ const app = new Hono<AuthenticatedEnv>()
 
         return c.json(session)
     })
-    .post('/', createSessionValidator, async (c) => {
+    .post('/', requireCreditsBalance, createSessionValidator, async (c) => {
         // await new Promise((r) => setTimeout(r, 5000))
 
         // throw new HTTPException(500, {
