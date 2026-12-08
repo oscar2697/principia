@@ -94,6 +94,37 @@ async function streamAIResponse(
     const resolvedModel = resolveChatModel(model)
     let completedUsage: LanguageModelUsage | null = null
 
+    const aggregateStepUsage = (steps: { usage: LanguageModelUsage }[]): LanguageModelUsage | null => {
+        if (steps.length === 0) return null
+
+        let inputTokens = 0
+        let outputTokens = 0
+        let totalTokens = 0
+
+        for (const step of steps) {
+            inputTokens += step.usage.inputTokens ?? 0
+            outputTokens += step.usage.outputTokens ?? 0
+            totalTokens += step.usage.totalTokens ?? 0
+        }
+
+        if (inputTokens === 0 && outputTokens === 0 && totalTokens === 0) return null
+
+        return {
+            inputTokens,
+            outputTokens,
+            totalTokens,
+            inputTokenDetails: {
+                noCacheTokens: undefined,
+                cacheReadTokens: undefined,
+                cacheWriteTokens: undefined,
+            },
+            outputTokenDetails: {
+                textTokens: undefined,
+                reasoningTokens: undefined,
+            },
+        }
+    }
+
     const persistInterruptedMessage = async () => {
         const fullText = parts
             .filter((p) => p.type === 'text')
@@ -166,6 +197,11 @@ async function streamAIResponse(
             providerOptions: resolvedModel.providerOptions,
             onFinish(event) {
                 completedUsage = event.totalUsage
+            },
+            onAbort(event) {
+                if (completedUsage) return
+
+                completedUsage = aggregateStepUsage(event.steps)
             }
         })
 

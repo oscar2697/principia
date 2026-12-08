@@ -69,7 +69,7 @@ export async function createCheckoutUrl({ customerExternalId, requestUrl }: Crea
 export async function createCustomerPortalUrl({ customerExternalId, requestUrl }: CreateCheckoutUrlParams) {
     const result = await polar.customerSessions.create({
         external_customer_id: customerExternalId,
-        return_url: new URL('billing/success', requestUrl).toString()
+        return_url: new URL('/billing/success', requestUrl).toString()
     })
 
     return result.customer_portal_url
@@ -98,7 +98,7 @@ type IngestAiUsageParams = {
     externalCustomerId: string
     eventId: string
     credits: number
-};
+}
 
 export async function ingestAiUsage({ externalCustomerId, eventId, credits }: IngestAiUsageParams) {
     if (credits <= 0) return
