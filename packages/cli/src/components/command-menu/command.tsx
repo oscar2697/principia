@@ -3,6 +3,7 @@ import { ThemeDialogContent, SesssionsDialogContent, AgentsDialogContent, Models
 import type { CommandType } from "./types"
 import { performLogin } from "../../lib/oauth"
 import { clearAuth } from "../../lib/auth"
+import { openBillingPortal, openUpgradeCheckout } from "../../lib/upgrade"
 
 export const COMMANDS: CommandType[] = [
     {
@@ -90,9 +91,9 @@ export const COMMANDS: CommandType[] = [
         value: '/logout',
         action: (ctx) => {
             clearAuth()
-            ctx.toast.show({ 
-                variant: 'success', 
-                message: 'Logged out successfully' 
+            ctx.toast.show({
+                variant: 'success',
+                message: 'Logged out successfully'
             })
         }
     },
@@ -100,16 +101,48 @@ export const COMMANDS: CommandType[] = [
         name: 'upgrade',
         description: 'Upgrade your account',
         value: '/upgrade',
-        action: (ctx) => {
+        action: async (ctx) => {
             ctx.toast.show({ message: 'Opening credits checkout...' })
+
+            try {
+                await openUpgradeCheckout()
+
+                ctx.toast.show({
+                    variant: 'success',
+                    message: 'Checkout opened in browser.'
+                })
+            } catch (error) {
+                const message = error instanceof Error ? error.message : 'Failed to open checkout'
+
+                ctx.toast.show({
+                    variant: 'error',
+                    message
+                })
+            }
         }
     },
     {
         name: 'usage',
         description: 'View your usage',
         value: '/usage',
-        action: (ctx) => {
+        action: async (ctx) => {
             ctx.toast.show({ message: 'Opening billing portal...' })
+
+            try {
+                await openBillingPortal()
+
+                ctx.toast.show({
+                    variant: 'success',
+                    message: 'Billing portal opened in browser.'
+                })
+            } catch (error) {
+                const message = error instanceof Error ? error.message : 'Failed to open billing portal.'
+
+                ctx.toast.show({
+                    variant: 'error',
+                    message
+                })
+            }
         }
     },
     {
