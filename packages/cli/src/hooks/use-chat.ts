@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useChat as useAiChat } from "@ai-sdk/react"
 import { DefaultChatTransport, type InferUITools, isToolUIPart, lastAssistantMessageIsCompleteWithToolCalls, type LanguageModelUsage, type UIMessage, } from "ai"
 import { type ModeType, type SupportedChatModelId, type ToolContracts } from "@principia/shared"
@@ -58,11 +58,18 @@ export function useChat(sessionId: string, initialMessages: Message[]) {
         }
     }, [])
 
-    const cancelTurn = () => {
+    const cancelTurn = useCallback(() => {
+        // Only an active turn is cancelled: bump the generation so late tool
+        // results from it are discarded, and drop the controller so tools
+        // started after the stop never run. A no-op when idle, so stray
+        // calls (e.g. unmount cleanup) can never kill a live turn by
+        // themselves — the stop below handles that explicitly.
+        if (!turnControllerRef.current) return
+
         turnGenerationRef.current += 1
-        turnControllerRef.current?.abort()
+        turnControllerRef.current.abort()
         turnControllerRef.current = null
-    }
+    }, [])
     const transport = useMemo(() => {
         return new DefaultChatTransport<Message>({
             api: apiClient.chat.$url().toString(),
@@ -138,31 +145,44 @@ export function useChat(sessionId: string, initialMessages: Message[]) {
         }
     })
 
+    // Stable identities: session.tsx runs abort() in an effect cleanup keyed
+    // on it, so a new function identity per render would abort the live turn
+    // on every render. Mirror the latest chat actions through a ref instead
+    // of closing over the per-render chat object.
+    const chatRef = useRef(chat)
+    chatRef.current = chat
+
+    const submit = useCallback((params: { userText: string, mode: ModeType, model: SupportedChatModelId, messageId?: string }) => {
+        cancelTurn()
+        setToolRoundLimitError(null)
+        turnControllerRef.current = new AbortController()
+
+        return chatRef.current.sendMessage({
+            text: params.userText,
+            metadata: {
+                mode: params.mode,
+                model: params.model,
+            },
+            ...(params.messageId ? { messageId: params.messageId } : {}),
+        })
+    }, [cancelTurn])
+
+    const abort = useCallback(() => {
+        cancelTurn()
+        void chatRef.current.stop()
+    }, [cancelTurn])
+
+    const interrupt = useCallback(() => {
+        cancelTurn()
+        void chatRef.current.stop()
+    }, [cancelTurn])
+
     return {
         messages: chat.messages,
         status: chat.status,
         error: chat.error ?? toolRoundLimitError,
-        submit: (params: { userText: string, mode: ModeType, model: SupportedChatModelId, messageId?: string }) => {
-            cancelTurn()
-            setToolRoundLimitError(null)
-            turnControllerRef.current = new AbortController()
-
-            return chat.sendMessage({
-                text: params.userText,
-                metadata: {
-                    mode: params.mode,
-                    model: params.model,
-                },
-                ...(params.messageId ? { messageId: params.messageId } : {}),
-            })
-        },
-        abort: () => {
-            cancelTurn()
-            chat.stop()
-        },
-        interrupt: () => {
-            cancelTurn()
-            chat.stop()
-        },
+        submit,
+        abort,
+        interrupt,
     }
 }

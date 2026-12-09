@@ -4,7 +4,12 @@
     "private": true,
     "scripts": {
         "dev:cli": "bun run --watch packages/cli/src/index.tsx",
-        "dev:server": "bun run --filter @principia/server dev"
+        "dev:server": "bun run --filter @principia/server dev",
+        "build:cli": "bun run --filter @principia/cli build",
+        "link:cli": "bun run build:cli && cd packages/cli && bun link"
     },
-    "workspaces": ["packages/*"]
+    "workspaces": ["packages/*"],
+    "dependencies": {
+        "dotenv": "^18.0.10"
+    }
 }
