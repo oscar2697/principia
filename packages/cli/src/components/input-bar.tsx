@@ -12,7 +12,7 @@ import { useDialog } from "../providers/dialog"
 import { useTheme } from "../providers/theme"
 import { useNavigate } from "react-router"
 import { usePromptConfig } from "../providers/prompt-config"
-import { Mode } from "@principia/database"
+import { Mode } from "@principia/shared"
 import { isAbsolute, relative, resolve } from "node:path"
 import { readdir } from "node:fs/promises"
 

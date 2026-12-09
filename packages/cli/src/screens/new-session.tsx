@@ -5,12 +5,12 @@ import { SessionShell } from "../components/session-shell"
 import z from "zod"
 import { useToast } from "../providers/toast"
 import { apiClient } from "../lib/api-client"
-import { Mode } from '@principia/database/enums'
+import { Mode, modeSchema } from "@principia/shared"
 import { getErrorsMessage } from "../lib/http-errors"
 
 const newSessionMessage = z.object({
     message: z.string(),
-    mode: z.enum(Mode),
+    mode: modeSchema,
     model: z.string()
 })
 
@@ -42,14 +42,7 @@ export function NewSession() {
             try {
                 const res = await apiClient.sessions.$post({
                     json: {
-                        title: state.message.slice(0, 100),
-                        cwd: process.cwd(),
-                        initialMessage: {
-                            role: 'USER',
-                            content: state.message,
-                            mode: state.mode,
-                            model: state.model
-                        }
+                        title: state.message.slice(0, 100)
                     }
                 })
 
@@ -60,7 +53,7 @@ export function NewSession() {
 
                 const session = await res.json()
 
-                navigate(`/sessions/${session.id}`, { replace: true, state: { session } })
+                navigate(`/sessions/${session.id}`, { replace: true, state: { session, initialPrompt: state } })
             } catch (error) {
                 if (ignore) return
 

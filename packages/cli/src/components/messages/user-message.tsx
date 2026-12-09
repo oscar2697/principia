@@ -1,10 +1,10 @@
 import { useTheme } from "../../providers/theme"
-import { Mode } from '@principia/database/enums'
+import { Mode, type ModeType } from "@principia/shared"
 import { EmptyBorder } from "../border"
 
 type Props = {
     message: string
-    mode: Mode
+    mode: ModeType
 }
 
 export function UserMessage({ message, mode }: Props) {

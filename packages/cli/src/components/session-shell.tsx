@@ -14,6 +14,7 @@ type Props = {
 
 export function SessionShell({ children, onSubmit, inputDisabled = false, loading = false, interruptible = false }: Props) {
     const { mode } = usePromptConfig()
+
     return (
         <box
             flexDirection="column"
@@ -30,7 +31,7 @@ export function SessionShell({ children, onSubmit, inputDisabled = false, loadin
                 stickyScroll
                 stickyStart="bottom"
             >
-                <box gap={1}>
+                <box>
                     {children}
                 </box>
             </scrollbox>

@@ -1,12 +1,11 @@
-import { Mode } from "@principia/database"
-import { DEFAULT_CHAT_MODEL_ID, type SupportedChatModelId } from "@principia/shared"
+import { DEFAULT_CHAT_MODEL_ID, Mode, type ModeType, type SupportedChatModelId } from "@principia/shared"
 import type { ReactNode } from "react"
 import { createContext, useCallback, useContext, useState } from "react"
 
 type PromptConfigContexValue = {
-    mode: Mode
+    mode: ModeType
     toggleMode: () => void
-    setMode: (mode: Mode) => void
+    setMode: (mode: ModeType) => void
     model: SupportedChatModelId
     setModel: (model: SupportedChatModelId) => void
 }
@@ -30,7 +29,7 @@ type PromptConfigProviderProps = {
 }
 
 export function PromptConfigProvider({ children }: PromptConfigProviderProps) {
-    const [mode, setMode] = useState<Mode>(Mode.PLAN)
+    const [mode, setMode] = useState<ModeType>(Mode.PLAN)
     const [model, setModel] = useState<SupportedChatModelId>(DEFAULT_CHAT_MODEL_ID)
 
     const toggleMode = useCallback(() => {
