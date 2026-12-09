@@ -19,6 +19,7 @@ const sessionLocationSchema = z.object({
     session: z.custom<Session>((val) => val != null && typeof val === 'object' && 'id' in val),
     initialPrompt: z
         .object({
+            id: z.string(),
             message: z.string(),
             mode: z.custom<ModeType>(),
             model: z.custom<SupportedChatModelId>(),
@@ -47,7 +48,7 @@ function ChatMessage({ msg }: { msg: Message }) {
     )
 }
 
-function SessionChat({ session, initialPrompt }: { session: SessionData, initialPrompt?: { message: string; mode: ModeType; model: SupportedChatModelId } }) {
+function SessionChat({ session, initialPrompt }: { session: SessionData, initialPrompt?: { id: string; message: string; mode: ModeType; model: SupportedChatModelId } }) {
     const [initialMessages] = useState(() => session.messages as unknown as Message[])
     const { isTopLayer } = useKeyboardLayer()
     const { mode, model } = usePromptConfig()
@@ -76,6 +77,7 @@ function SessionChat({ session, initialPrompt }: { session: SessionData, initial
             userText: initialPrompt.message,
             mode: initialPrompt.mode,
             model: initialPrompt.model,
+            messageId: initialPrompt.id,
         })
     }, [initialPrompt, submit])
 

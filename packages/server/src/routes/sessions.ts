@@ -3,11 +3,20 @@ import { zValidator } from "@hono/zod-validator"
 import { Hono } from "hono"
 //import { HTTPException } from "hono/http-exception"
 import { db } from '@principia/database/client'
+import type { Prisma } from "@principia/database"
+import { modeSchema } from "@principia/shared"
 import type { AuthenticatedEnv } from "../middleware/require-auth"
 import { requireCreditsBalance } from "../middleware/require-credits-balance"
+import { isSupportedChatModel } from "../lib/model"
 
 const createSessionsSchema = z.object({
     title: z.string(),
+    initialMessage: z.object({
+        id: z.string().min(1),
+        text: z.string().min(1),
+        mode: modeSchema,
+        model: z.string().refine(isSupportedChatModel, "Unsupported model"),
+    }).optional(),
 })
 
 const createSessionValidator = zValidator('json', createSessionsSchema, (result, c) => {
@@ -64,12 +73,24 @@ const app = new Hono<AuthenticatedEnv>()
         // })
 
         const userId = c.get('userId')
-        const data = c.req.valid('json')
+        const { initialMessage, ...rest } = c.req.valid('json')
 
         const session = await db.session.create({
             data: {
-                ...data,
-                userId
+                ...rest,
+                userId,
+                ...(initialMessage
+                    ? {
+                        messages: [
+                            {
+                                id: initialMessage.id,
+                                role: "user",
+                                parts: [{ type: "text", text: initialMessage.text }],
+                                metadata: { mode: initialMessage.mode, model: initialMessage.model },
+                            },
+                        ] as unknown as Prisma.InputJsonValue,
+                    }
+                    : {}),
             }
         })
 

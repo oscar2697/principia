@@ -40,9 +40,20 @@ export function NewSession() {
         let ignore = false
         const createSession = async () => {
             try {
+                // Persist the full prompt as a message with a stable ID so it
+                // survives reloads; generation later reuses this ID instead of
+                // adding the prompt a second time.
+                const messageId = crypto.randomUUID()
+
                 const res = await apiClient.sessions.$post({
                     json: {
-                        title: state.message.slice(0, 100)
+                        title: state.message.slice(0, 100),
+                        initialMessage: {
+                            id: messageId,
+                            text: state.message,
+                            mode: state.mode,
+                            model: state.model,
+                        },
                     }
                 })
 
@@ -53,7 +64,7 @@ export function NewSession() {
 
                 const session = await res.json()
 
-                navigate(`/sessions/${session.id}`, { replace: true, state: { session, initialPrompt: state } })
+                navigate(`/sessions/${session.id}`, { replace: true, state: { session, initialPrompt: { ...state, id: messageId } } })
             } catch (error) {
                 if (ignore) return
 
