@@ -2,22 +2,21 @@ import z from "zod"
 import { zValidator } from "@hono/zod-validator"
 import { Hono } from "hono"
 //import { HTTPException } from "hono/http-exception"
-import { MessageStatus, Mode, Role } from "@principia/database/enums"
 import { db } from '@principia/database/client'
+import type { Prisma } from "@principia/database"
+import { modeSchema } from "@principia/shared"
 import type { AuthenticatedEnv } from "../middleware/require-auth"
-import { isSupportedChatModel } from "../lib/model"
 import { requireCreditsBalance } from "../middleware/require-credits-balance"
+import { isSupportedChatModel } from "../lib/model"
 
 const createSessionsSchema = z.object({
     title: z.string(),
-    cwd: z.string().optional(),
     initialMessage: z.object({
-        role: z.enum(Role),
-        content: z.string(),
-        mode: z.enum(Mode),
-        model: z.string().refine(isSupportedChatModel, 'Unsupported Model')
-    })
-        .optional()
+        id: z.string().min(1),
+        text: z.string().min(1),
+        mode: modeSchema,
+        model: z.string().refine(isSupportedChatModel, "Unsupported model"),
+    }).optional(),
 })
 
 const createSessionValidator = zValidator('json', createSessionsSchema, (result, c) => {
@@ -55,12 +54,7 @@ const app = new Hono<AuthenticatedEnv>()
         const userId = c.get('userId')
 
         const session = await db.session.findUnique({
-            where: { id, userId },
-            include: {
-                messages: {
-                    orderBy: { createdAt: 'asc' }
-                }
-            }
+            where: { id, userId }
         })
 
         if (!session) {
@@ -79,23 +73,25 @@ const app = new Hono<AuthenticatedEnv>()
         // })
 
         const userId = c.get('userId')
-        const { initialMessage, ...data } = c.req.valid('json')
+        const { initialMessage, ...rest } = c.req.valid('json')
 
         const session = await db.session.create({
             data: {
-                ...data,
+                ...rest,
                 userId,
-                ...(initialMessage && {
-                    messages: {
-                        create: {
-                            ...initialMessage,
-                            status: MessageStatus.COMPLETE
-                        }
+                ...(initialMessage
+                    ? {
+                        messages: [
+                            {
+                                id: initialMessage.id,
+                                role: "user",
+                                parts: [{ type: "text", text: initialMessage.text }],
+                                metadata: { mode: initialMessage.mode, model: initialMessage.model },
+                            },
+                        ] as unknown as Prisma.InputJsonValue,
                     }
-                })
-            },
-
-            include: { messages: true }
+                    : {}),
+            }
         })
 
         return c.json(session, 201)

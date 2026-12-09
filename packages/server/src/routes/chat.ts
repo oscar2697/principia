@@ -1,538 +1,253 @@
-import { MessageStatus, Mode } from "@principia/database/enums"
-import z from "zod"
-import { isSupportedChatModel, resolveChatModel } from "../lib/model"
-import { zValidator } from "@hono/zod-validator"
-import { streamSSE } from "hono/streaming"
-import { messagePartsSchema, toolCallArgsSchema, type ChatStreamEvent, type MessagePart } from "@principia/shared"
-import { db } from "@principia/database/client"
 import { Hono } from "hono"
-import { streamText as aiStreamtext, stepCountIs, type LanguageModelUsage } from "ai"
+import { zValidator } from "@hono/zod-validator"
+import { z } from "zod"
+import { convertToModelMessages, streamText, validateUIMessages, type InferUITools, type LanguageModelUsage, type UIMessage, } from "ai"
+import { db } from "@principia/database/client"
 import type { Prisma } from "@principia/database"
-import { createTools } from "../tools"
+import { getToolContracts, modeSchema, type ModeType, type ToolContracts } from "@principia/shared"
 import { buildSystemPrompt } from "../system-prompt"
 import type { AuthenticatedEnv } from "../middleware/require-auth"
+import { requireCreditsBalance } from "../middleware/require-credits-balance"
 import { calculateCreditsForUsage } from "../lib/credits"
 import { ingestAiUsage } from "../lib/polar"
-import { requireCreditsBalance } from "../middleware/require-credits-balance"
+import { isSupportedChatModel, resolveChatModel } from "../lib/model"
+
+type ChatMessageMetadata = {
+    mode?: ModeType
+    model?: string
+    durationMs?: number
+    usage?: LanguageModelUsage
+}
+
+type principiaUIMessage = UIMessage<ChatMessageMetadata, never, InferUITools<ToolContracts>>
 
 const submitSchema = z.object({
-    content: z.string(),
-    mode: z.enum(Mode),
-    model: z.string().refine(isSupportedChatModel, 'Unsopported Model')
+    id: z.string(),
+    messages: z
+        .array(
+            z.custom<principiaUIMessage>((value) => {
+                return value != null && typeof value === "object" && "id" in value && "parts" in value
+            }),
+        )
+        .min(1),
+    mode: modeSchema,
+    model: z.string().refine(isSupportedChatModel, "Unsupported model"),
 })
 
-const submitValidator = zValidator('json', submitSchema, (result, c) => {
+const submitValidator = zValidator("json", submitSchema, (result, c) => {
     if (!result.success) {
-        return c.json({ error: 'Invalid request body' }, 400)
+        return c.json({ error: "Invalid request body" }, 400)
     }
 })
 
-const activeSessionOperations = new Map<string, AbortController>()
+function hasPendingToolCalls(message: principiaUIMessage) {
+    return message.parts.some((part) => {
+        if (part.type === "dynamic-tool" || part.type.startsWith("tool-")) {
+            const state = (part as { state?: string }).state
+            
+            return state !== "output-available" && state !== "output-error"
+        }
 
-// Strip error messages and empty 
-function buildConversationHistory(
-    messages: {
-        role: 'USER' | 'ASSISTANT' | 'ERROR'
-        content: string
-        status: MessageStatus
-    }[]
-) {
-    return messages.flatMap((m) => {
-        if (m.role == 'ERROR') return []
-        if (m.role == 'ASSISTANT' && m.content.length === 0) return []
-
-        return [
-            {
-                role: m.role === 'USER' ? ('user' as const) : ('assistant' as const),
-                content: m.content
-            }
-        ]
+        return false
     })
 }
 
-function getResumableUserMessage(messages:
-    {
-        role: 'USER' | 'ASSISTANT' | 'ERROR'
-        model: string; mode: Mode
-    }[],
-) {
-    const lastMessage = messages[messages.length - 1]
+// Stable usage-event key, unique to each provider round. Several rounds can
+// share one assistant message ID (tool continuations keep the existing ID),
+// so the key includes this round's pending tool calls; the final text round
+// keeps the plain message key.
+export function buildUsageEventId(responseMessage: principiaUIMessage) {
+    const pendingToolCallIds = responseMessage.parts
+        .flatMap((part) => {
+            if (part.type !== "dynamic-tool" && !part.type.startsWith("tool-")) return []
 
-    if (!lastMessage || lastMessage.role !== 'USER') {
-        return null
+            const state = (part as { state?: string }).state
+
+            // Only this round's still-pending calls: outputs from earlier
+            // rounds live in the same message and must not join the key.
+            if (state === "output-available" || state === "output-error") return []
+
+            return [(part as { toolCallId?: string }).toolCallId]
+        })
+        .filter((id): id is string => typeof id === "string" && id.length > 0)
+        .sort()
+
+    if (pendingToolCallIds.length > 0) {
+        return `chat-message:${responseMessage.id}:tools-${pendingToolCallIds.join(".")}`
     }
 
-    return lastMessage
+    if (hasPendingToolCalls(responseMessage)) {
+        return `chat-message:${responseMessage.id}:tools-pending`
+    }
+
+    return `chat-message:${responseMessage.id}`
 }
 
-type StreamParams = {
-    sessionId: string
-    userId: string
-    model: string
-    cwd: string | null
-    history: {
-        role: 'user' | 'assistant'
-        content: string
-    }[]
-    mode: Mode
-    abortController: AbortController
+const MAX_TRANSCRIPT_WRITE_RETRIES = 5
+
+function mergeMessagesById(current: principiaUIMessage[], incoming: principiaUIMessage[]) {
+    const merged = [...current]
+
+    for (const message of incoming) {
+        const existingMessageIndex = merged.findIndex((m) => m.id === message.id)
+
+        if (existingMessageIndex === -1) {
+            merged.push(message)
+        } else {
+            merged[existingMessageIndex] = message
+        }
+    }
+
+    return merged
 }
 
-type IngestUsageForMessageParams = {
-    messageId: string
-    status: 'complete' | 'interrupted'
-}
+// Merges incoming messages into the latest stored transcript using
+// compare-and-swap on the full messages value, so concurrent turns cannot
+// silently replace each other's entries. Same-ID messages (e.g. an assistant
+// message updated by a tool continuation) replace in place.
+async function persistMergedTranscript(sessionId: string, userId: string, incoming: principiaUIMessage[]) {
+    for (let attempt = 0; attempt < MAX_TRANSCRIPT_WRITE_RETRIES; attempt++) {
+        const session = await db.session.findUnique({
+            where: { id: sessionId, userId },
+        })
 
-async function streamAIResponse(
-    stream: Parameters<Parameters<typeof streamSSE>[1]>[0],
-    params: StreamParams
-) {
-    const { sessionId, userId, model, cwd, history, mode, abortController } = params
-    const startTime = Date.now()
-    const tools = cwd ? createTools(cwd, mode) : undefined
-    const parts: MessagePart[] = []
-    const resolvedModel = resolveChatModel(model)
-    let completedUsage: LanguageModelUsage | null = null
+        if (!session) throw new Error("Session not found")
 
-    const aggregateStepUsage = (steps: { usage: LanguageModelUsage }[]): LanguageModelUsage | null => {
-        if (steps.length === 0) return null
+        const current = Array.isArray(session.messages) ? (session.messages as unknown as principiaUIMessage[]) : []
+        const merged = mergeMessagesById(current, incoming)
 
-        let inputTokens = 0
-        let outputTokens = 0
-        let totalTokens = 0
-
-        for (const step of steps) {
-            inputTokens += step.usage.inputTokens ?? 0
-            outputTokens += step.usage.outputTokens ?? 0
-            totalTokens += step.usage.totalTokens ?? 0
-        }
-
-        if (inputTokens === 0 && outputTokens === 0 && totalTokens === 0) return null
-
-        return {
-            inputTokens,
-            outputTokens,
-            totalTokens,
-            inputTokenDetails: {
-                noCacheTokens: undefined,
-                cacheReadTokens: undefined,
-                cacheWriteTokens: undefined,
-            },
-            outputTokenDetails: {
-                textTokens: undefined,
-                reasoningTokens: undefined,
-            },
-        }
-    }
-
-    const persistInterruptedMessage = async () => {
-        const fullText = parts
-            .filter((p) => p.type === 'text')
-            .map((p) => p.text)
-            .join('')
-
-        if (fullText.length === 0 && parts.length === 0) return
-
-        const elapsedMs = Date.now() - startTime
-        const validatedParts: Prisma.InputJsonValue | undefined = parts.length > 0 ? messagePartsSchema.parse(parts) : undefined
-
-        return db.message.create({
+        const result = await db.session.updateMany({
+            where: { id: sessionId, userId, messages: { equals: current as unknown as Prisma.InputJsonValue } },
             data: {
-                sessionId,
-                role: 'ASSISTANT',
-                status: MessageStatus.INTERRUPTED,
-                model,
-                content: fullText,
-                parts: validatedParts,
-                mode,
-                duration: Math.round(elapsedMs / 1000)
-            }
-        })
-    }
-
-    const ingestUsageForMessage = async ({ messageId, status }: IngestUsageForMessageParams) => {
-        if (!completedUsage) return
-
-        try {
-            const billableUsage = calculateCreditsForUsage({
-                provider: resolvedModel.provider,
-                model: resolvedModel.modelId,
-                usage: completedUsage,
-            })
-
-            await ingestAiUsage({
-                externalCustomerId: userId,
-                eventId: `chat-message:${messageId}`,
-                credits: billableUsage.credits
-            })
-        } catch (error) {
-            console.error('Failed to ingest Polar AI usage for chat message', {
-                error,
-                sessionId,
-                messageId,
-                userId
-            })
-        }
-    }
-
-    const persistInterruptedMessageAndUsage = async () => {
-        const interruptedMessage = await persistInterruptedMessage()
-
-        if (!interruptedMessage) return
-
-        await ingestUsageForMessage({
-            messageId: interruptedMessage.id,
-            status: 'interrupted'
-        })
-    }
-
-    try {
-        const result = aiStreamtext({
-            model: resolvedModel.model,
-            system: buildSystemPrompt({ cwd, mode }),
-            messages: history,
-            tools,
-            stopWhen: tools ? stepCountIs(50) : undefined,
-            abortSignal: abortController.signal,
-            providerOptions: resolvedModel.providerOptions,
-            onFinish(event) {
-                completedUsage = event.totalUsage
+                messages: merged as unknown as Prisma.InputJsonValue,
             },
-            onAbort(event) {
-                if (completedUsage) return
-
-                completedUsage = aggregateStepUsage(event.steps)
-            }
         })
 
-        for await (const part of result.fullStream) {
-            if (stream.aborted) break
-
-            if (part.type === 'reasoning-delta') {
-                const last = parts[parts.length - 1]
-
-                if (last && last.type === 'reasoning') {
-                    last.text += part.text
-                } else {
-                    parts.push({
-                        type: 'reasoning',
-                        text: part.text
-                    })
-                }
-
-                const event: ChatStreamEvent = {
-                    type: 'reasoning-delta',
-                    text: part.text
-                }
-
-                await stream.writeSSE({
-                    event: 'reasoning-delta',
-                    data: JSON.stringify(event)
-                })
-            }
-
-            if (part.type === 'text-delta') {
-                const last = parts[parts.length - 1]
-
-                if (last && last.type === 'text') {
-                    last.text += part.text
-                } else {
-                    parts.push({
-                        type: 'text',
-                        text: part.text
-                    })
-                }
-
-                const event: ChatStreamEvent = {
-                    type: 'text-delta',
-                    text: part.text
-                }
-
-                await stream.writeSSE({
-                    event: 'text-delta',
-                    data: JSON.stringify(event)
-                })
-            }
-
-            if (part.type === 'tool-call') {
-                const args = toolCallArgsSchema.parse(part.input)
-
-                parts.push({
-                    type: 'tool-call',
-                    id: part.toolCallId,
-                    name: part.toolName,
-                    args,
-                })
-
-                const event: ChatStreamEvent = {
-                    type: 'tool-call',
-                    toolCallId: part.toolCallId,
-                    toolName: part.toolName,
-                    args,
-                }
-
-                await stream.writeSSE({
-                    event: 'tool-call',
-                    data: JSON.stringify(event)
-                })
-            }
-
-            if (part.type === 'tool-result') {
-                const resultStr = typeof part.output === 'string' ? part.output : JSON.stringify(part.output)
-                const tcPart = parts.find((p): p is Extract<MessagePart, { type: 'tool-call' }> => p.type === 'tool-call' && p.id === part.toolCallId)
-
-                if (tcPart) {
-                    tcPart.result = resultStr
-                }
-
-                const event: ChatStreamEvent = {
-                    type: 'tool-result',
-                    toolCallId: part.toolCallId,
-                    result: resultStr
-                }
-
-                await stream.writeSSE({
-                    event: 'tool-result',
-                    data: JSON.stringify(event)
-                })
-            }
-
-            if (part.type === 'error') {
-                throw part.error
-            }
-        }
-
-        if (stream.aborted || abortController.signal.aborted) {
-            await persistInterruptedMessageAndUsage()
-            return
-        }
-
-        const elapsedMs = Date.now() - startTime
-
-        const fullText = parts
-            .filter((p) => p.type === 'text')
-            .map((p) => p.text)
-            .join('')
-
-        const validatedParts: Prisma.InputJsonValue | undefined = parts.length > 0 ? messagePartsSchema.parse(parts) : undefined
-
-        const assistantMessage = await db.message.create({
-            data: {
-                sessionId,
-                role: 'ASSISTANT',
-                status: MessageStatus.COMPLETE,
-                model,
-                content: fullText,
-                parts: validatedParts,
-                mode,
-                duration: Math.round(elapsedMs / 1000)
-            }
-        })
-
-        await ingestUsageForMessage({
-            messageId: assistantMessage.id,
-            status: 'complete'
-        })
-
-        const doneEvent: ChatStreamEvent = {
-            type: 'done',
-            messageId: assistantMessage.id,
-            durationMs: elapsedMs
-        }
-
-        await stream.writeSSE({
-            event: 'done',
-            data: JSON.stringify(doneEvent)
-        })
-    } catch (error) {
-        if (abortController.signal.aborted) {
-            await persistInterruptedMessageAndUsage()
-            return
-        }
-
-        const message = error instanceof Error ? error.message : String(error)
-
-        await db.message.create({
-            data: {
-                sessionId,
-                role: 'ERROR',
-                status: MessageStatus.COMPLETE,
-                model,
-                content: message,
-                mode,
-            }
-        })
-
-        const errorEvents: ChatStreamEvent = { type: 'error', message }
-        await stream.writeSSE({
-            event: 'error',
-            data: JSON.stringify(errorEvents)
-        })
+        if (result.count === 1) return merged
     }
+
+    throw new Error("Session was updated concurrently; please retry")
 }
 
 const app = new Hono<AuthenticatedEnv>()
-    .post('/:sessionId/resume', async (c) => {
-        const sessionId = c.req.param('sessionId')
-        const userId = c.get('userId')
+    .post(
+        "/",
+        requireCreditsBalance,
+        submitValidator,
+        async (c) => {
+            const userId = c.get("userId")
+            const { id, messages, mode, model } = c.req.valid("json")
 
-        const session = await db.session.findUnique({
-            where: {
-                id: sessionId,
-                userId
-            },
-            include: {
-                messages: {
-                    orderBy: {
-                        createdAt: 'asc'
-                    }
-                }
-            }
-        })
-
-        if (!session) {
-            return c.json({ error: 'Session not found' }, 404)
-        }
-
-        const resumableMessage = getResumableUserMessage(session.messages)
-
-        if (!resumableMessage) {
-            return c.json({ error: 'Session has no pending user message to resume' }, 409)
-        }
-
-        if (!isSupportedChatModel(resumableMessage.model)) {
-            return c.json({ error: `Session uses unsupported model: ${resumableMessage.model}` }, 409)
-        }
-
-        const existingAbortController = activeSessionOperations.get(sessionId)
-        if (existingAbortController) {
-            if (!existingAbortController.signal.aborted) {
-                existingAbortController.abort()
-            }
-        }
-
-        const abortController = new AbortController()
-        activeSessionOperations.set(sessionId, abortController)
-
-        const history = buildConversationHistory(session.messages)
-        try {
-            return streamSSE(c, async (stream) => {
-                stream.onAbort(() => {
-                    abortController.abort()
-                })
-
-                try {
-                    await streamAIResponse(stream, {
-                        sessionId,
-                        userId,
-                        model: resumableMessage.model,
-                        cwd: session.cwd,
-                        history,
-                        mode: resumableMessage.mode,
-                        abortController
-                    })
-                } finally {
-                    activeSessionOperations.delete(sessionId)
-                }
-            },
-                async (error, stream) => {
-                    activeSessionOperations.delete(sessionId)
-
-                    const message = error instanceof Error ? error.message : String(error)
-                    const errorEvent: ChatStreamEvent = { type: 'error', message }
-                    await stream.writeSSE({
-                        event: 'error',
-                        data: JSON.stringify(errorEvent)
-                    })
-                }
-            )
-        } catch (error) {
-            activeSessionOperations.delete(sessionId)
-            throw error
-        }
-    })
-    .post('/:sessionId', requireCreditsBalance, submitValidator, async (c) => {
-        const sessionId = c.req.param('sessionId')
-        const userId = c.get('userId')
-
-        const session = await db.session.findUnique({
-            where: {
-                id: sessionId,
-                userId
-            },
-            include: {
-                messages: {
-                    orderBy: { createdAt: 'asc' }
-                }
-            }
-        })
-
-        if (!session) {
-            return c.json({ error: 'Session not found' }, 404)
-        }
-
-        const data = c.req.valid('json')
-
-        const existingAbortController = activeSessionOperations.get(sessionId)
-        if (existingAbortController) {
-            if (!existingAbortController.signal.aborted) {
-                existingAbortController.abort()
-            }
-        }
-
-        await db.message.create({
-            data: {
-                sessionId,
-                role: 'USER',
-                status: MessageStatus.COMPLETE,
-                model: data.model,
-                content: data.content,
-                mode: data.mode,
-            }
-        })
-
-        const history = buildConversationHistory([
-            ...session.messages,
-            {
-                role: 'USER',
-                content: data.content,
-                status: MessageStatus.COMPLETE
-            }
-        ])
-
-        const abortController = new AbortController()
-        activeSessionOperations.set(sessionId, abortController)
-
-        return streamSSE(c, async (stream) => {
-            stream.onAbort(() => {
-                abortController.abort()
+            const session = await db.session.findUnique({
+                where: { id, userId },
             })
 
-            try {
-                await streamAIResponse(stream, {
-                    sessionId,
-                    userId,
-                    model: data.model,
-                    cwd: session.cwd,
-                    history,
-                    mode: data.mode,
-                    abortController
-                })
-            } finally {
-                activeSessionOperations.delete(sessionId)
+            if (!session) {
+                return c.json({ error: "Session not found" }, 404)
             }
-        },
 
-            async (error, stream) => {
-                activeSessionOperations.delete(sessionId)
-                const message = error instanceof Error ? error.message : String(error)
-                const errorEvent: ChatStreamEvent = { type: 'error', message }
-                await stream.writeSSE({
-                    event: 'error',
-                    data: JSON.stringify(errorEvent)
-                })
+            const startTime = Date.now()
+            const tools = getToolContracts(mode)
+            const resolvedModel = resolveChatModel(model)
+            const previousMessages = Array.isArray(session.messages) ? (session.messages as unknown as principiaUIMessage[]) : []
+            const incomingMessages = messages.map((message) => ({
+                ...message,
+                metadata: { ...message.metadata, mode, model },
+            }) satisfies principiaUIMessage)
+            const mergedMessages = mergeMessagesById(previousMessages, incomingMessages)
+
+            const nextMessages = await validateUIMessages<principiaUIMessage>({
+                messages: mergedMessages,
+                tools,
+            })
+
+            // Persist accepted user messages before streaming so an abort
+            // cannot skip saving the prompt. Unfinished assistant output is
+            // still only saved by onFinish for completed responses.
+            const previousIds = new Set(previousMessages.map((m) => m.id))
+            const hasNewUserMessage = nextMessages.some((m) => m.role === "user" && !previousIds.has(m.id))
+
+            if (hasNewUserMessage) {
+                await persistMergedTranscript(id, userId, nextMessages)
             }
-        )
-    })
+
+            const modelMessages = await convertToModelMessages(nextMessages, { tools })
+            let completedUsage: LanguageModelUsage | null = null
+
+            const result = streamText({
+                model: resolvedModel.model,
+                system: buildSystemPrompt({ mode }),
+                messages: modelMessages,
+                tools,
+                providerOptions: resolvedModel.providerOptions,
+                onFinish(event) {
+                    completedUsage = event.totalUsage
+                },
+            })
+
+            return result.toUIMessageStreamResponse<principiaUIMessage>({
+                originalMessages: nextMessages,
+                // New assistant replies get server-generated IDs. When the
+                // last original message is an assistant message (tool
+                // continuation), the SDK keeps that existing ID instead of
+                // calling this generator.
+                generateMessageId: () => crypto.randomUUID(),
+                messageMetadata({ part }) {
+                    if (part.type === "start") {
+                        return { mode, model }
+                    }
+
+                    if (part.type !== "finish") return undefined
+
+                    return {
+                        mode,
+                        model,
+                        durationMs: Date.now() - startTime,
+                        ...(completedUsage ? { usage: completedUsage } : {}),
+                    }
+                },
+
+                async onFinish(event) {
+                    if (event.isAborted) return
+
+                    // Transcript finalization still waits for a completed
+                    // response, but each completed provider call is billed
+                    // independently below — including rounds that end by
+                    // requesting a client tool.
+                    const pendingTools = hasPendingToolCalls(event.responseMessage)
+
+                    if (!pendingTools) {
+                        await persistMergedTranscript(id, userId, event.messages as unknown as principiaUIMessage[])
+                    }
+
+                    if (!completedUsage) return
+
+                    try {
+                        const billableUsage = calculateCreditsForUsage({
+                            provider: resolvedModel.provider,
+                            model: resolvedModel.modelId,
+                            usage: completedUsage,
+                        })
+
+                        await ingestAiUsage({
+                            externalCustomerId: userId,
+                            eventId: buildUsageEventId(event.responseMessage),
+                            credits: billableUsage.credits,
+                        })
+                    } catch (error) {
+                        console.error("Failed to ingest Polar AI usage for chat message", {
+                            error,
+                            sessionId: id,
+                            messageId: event.responseMessage.id,
+                            userId,
+                        })
+                    }
+                },
+                onError(error) {
+                    return error instanceof Error ? error.message : String(error)
+                },
+            })
+        },
+    )
 
 export default app

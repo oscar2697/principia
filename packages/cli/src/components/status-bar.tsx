@@ -1,7 +1,7 @@
-import { TextAttributes } from "@opentui/core";
-import { useTheme } from "../providers/theme";
-import { usePromptConfig } from "../providers/prompt-config";
-import { Mode } from "@principia/database/enums";
+import { TextAttributes } from "@opentui/core"
+import { useTheme } from "../providers/theme"
+import { usePromptConfig } from "../providers/prompt-config"
+import { Mode } from "@principia/shared"
 
 export function StatusBar() {
     const { mode, model } = usePromptConfig()
